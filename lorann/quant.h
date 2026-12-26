@@ -104,6 +104,35 @@ LORANN_ALWAYS_INLINE inline __m512i dpbusd(__m512i c, const __m512i a, const __m
 }
 #endif
 
+LORANN_ALWAYS_INLINE inline void store_horizontal_add4(__m128i s0, __m128i s1, __m128i s2,
+                                                       __m128i s3, float *out) {
+  const __m128i h01 = _mm_hadd_epi32(s0, s1);
+  const __m128i h23 = _mm_hadd_epi32(s2, s3);
+  const __m128i sum = _mm_hadd_epi32(h01, h23);
+  _mm_storeu_ps(out, _mm_cvtepi32_ps(sum));
+}
+
+LORANN_ALWAYS_INLINE inline void store_horizontal_add4(__m256i s0, __m256i s1, __m256i s2,
+                                                       __m256i s3, float *out) {
+  const __m256i h01 = _mm256_hadd_epi32(s0, s1);
+  const __m256i h23 = _mm256_hadd_epi32(s2, s3);
+  const __m256i h0123 = _mm256_hadd_epi32(h01, h23);
+  const __m128i sum =
+      _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
+  _mm_storeu_ps(out, _mm_cvtepi32_ps(sum));
+}
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+LORANN_ALWAYS_INLINE inline void store_horizontal_add4(__m512i s0, __m512i s1, __m512i s2,
+                                                       __m512i s3, float *out) {
+  const __m256i t0 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti64x4_epi64(s0, 1));
+  const __m256i t1 = _mm256_add_epi32(_mm512_castsi512_si256(s1), _mm512_extracti64x4_epi64(s1, 1));
+  const __m256i t2 = _mm256_add_epi32(_mm512_castsi512_si256(s2), _mm512_extracti64x4_epi64(s2, 1));
+  const __m256i t3 = _mm256_add_epi32(_mm512_castsi512_si256(s3), _mm512_extracti64x4_epi64(s3, 1));
+  store_horizontal_add4(t0, t1, t2, t3, out);
+}
+#endif
+
 #endif
 
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__ARM_FEATURE_DOTPROD)
@@ -287,7 +316,7 @@ struct SQQuantizer {
 
   template <int Coefficients>
   struct BQuery {
-    static constexpr int batch_size = 1;
+    static constexpr int batch_size = 4;
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
     static constexpr int width = Coefficients;
 #else
@@ -324,17 +353,32 @@ struct SQQuantizer {
 
     template <int Columns>
     void score(const uint8_t *codes, float *result) const {
-      for (int col = 0; col < Columns; ++col) {
-        const uint8_t *column = codes + col * (Coefficients / div_factor);
-        auto sum = dpbusd(load_codes(column, 0), packets[0]);
-        for (int part = 1; part < chunks; ++part)
-          sum = dpbusd(sum, load_codes(column, part), packets[part]);
+      constexpr size_t stride = Coefficients / div_factor;
+      if constexpr (Columns == 4) {
+        auto s0 = dpbusd(load_codes(codes + 0 * stride, 0), packets[0]);
+        auto s1 = dpbusd(load_codes(codes + 1 * stride, 0), packets[0]);
+        auto s2 = dpbusd(load_codes(codes + 2 * stride, 0), packets[0]);
+        auto s3 = dpbusd(load_codes(codes + 3 * stride, 0), packets[0]);
+        for (int part = 1; part < chunks; ++part) {
+          s0 = dpbusd(s0, load_codes(codes + 0 * stride, part), packets[part]);
+          s1 = dpbusd(s1, load_codes(codes + 1 * stride, part), packets[part]);
+          s2 = dpbusd(s2, load_codes(codes + 2 * stride, part), packets[part]);
+          s3 = dpbusd(s3, load_codes(codes + 3 * stride, part), packets[part]);
+        }
+        store_horizontal_add4(s0, s1, s2, s3, result);
+      } else {
+        for (int col = 0; col < Columns; ++col) {
+          const uint8_t *column = codes + col * stride;
+          auto sum = dpbusd(load_codes(column, 0), packets[0]);
+          for (int part = 1; part < chunks; ++part)
+            sum = dpbusd(sum, load_codes(column, part), packets[part]);
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        if constexpr (width == 64)
-          result[col] = _mm512_reduce_add_epi32(sum);
-        else
+          if constexpr (width == 64)
+            result[col] = _mm512_reduce_add_epi32(sum);
+          else
 #endif
-          result[col] = horizontal_add(sum);
+            result[col] = horizontal_add(sum);
+        }
       }
     }
   };
@@ -471,16 +515,97 @@ struct SQ4Quantizer : SQQuantizer<4> {
   inline void matvec_product_A(const uint8_t *LORANN_RESTRICT A, const int8_t *LORANN_RESTRICT x,
                                float *LORANN_RESTRICT result, const size_t rows,
                                const size_t cols) const {
-    for (size_t j = 0; j < cols; ++j) {
-      __m256i sum = _mm256_setzero_si256();
+    const size_t col_stride = rows / 2;
+    size_t j = 0;
+
+    for (; j + 4 <= cols; j += 4) {
+      const uint8_t *a0 = A + j * col_stride;
+      const uint8_t *a1 = a0 + col_stride;
+      const uint8_t *a2 = a1 + col_stride;
+      const uint8_t *a3 = a2 + col_stride;
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+      __m512i sum0 = _mm512_setzero_si512();
+      __m512i sum1 = _mm512_setzero_si512();
+      __m512i sum2 = _mm512_setzero_si512();
+      __m512i sum3 = _mm512_setzero_si512();
+
+      size_t i = 0;
+      for (; i + 64 <= rows; i += 64) {
+        const __m512i raw_x = _mm512_loadu_si512(x + i);
+        // Permute 128-bit lanes [0, 2, 1, 3] so unpack512's [lo0, lo1, hi0, hi1] aligns with x.
+        const __m512i vec = _mm512_shuffle_i64x2(raw_x, raw_x, 0xD8);
+        const size_t off = i / 2;
+        sum0 = dpbusd(sum0, unpack512(a0 + off), vec);
+        sum1 = dpbusd(sum1, unpack512(a1 + off), vec);
+        sum2 = dpbusd(sum2, unpack512(a2 + off), vec);
+        sum3 = dpbusd(sum3, unpack512(a3 + off), vec);
+      }
+
+      __m256i t0 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum0), _mm512_extracti64x4_epi64(sum0, 1));
+      __m256i t1 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum1), _mm512_extracti64x4_epi64(sum1, 1));
+      __m256i t2 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum2), _mm512_extracti64x4_epi64(sum2, 1));
+      __m256i t3 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum3), _mm512_extracti64x4_epi64(sum3, 1));
+
+      if (i < rows) {
+        const __m256i vec256 = _mm256_loadu_si256((const __m256i *)(x + i));
+        const size_t off = i / 2;
+        t0 = dpbusd(t0, unpack256(a0 + off), vec256);
+        t1 = dpbusd(t1, unpack256(a1 + off), vec256);
+        t2 = dpbusd(t2, unpack256(a2 + off), vec256);
+        t3 = dpbusd(t3, unpack256(a3 + off), vec256);
+      }
+
+      store_horizontal_add4(t0, t1, t2, t3, result + j);
+#else
+      __m256i sum0 = _mm256_setzero_si256();
+      __m256i sum1 = _mm256_setzero_si256();
+      __m256i sum2 = _mm256_setzero_si256();
+      __m256i sum3 = _mm256_setzero_si256();
 
       for (size_t i = 0; i < rows; i += 32) {
-        const __m256i col_chunk = unpack256(A + (i + j * rows) / 2);
+        const __m256i vec_chunk = _mm256_loadu_si256((const __m256i *)(x + i));
+        const size_t off = i / 2;
+        sum0 = dpbusd(sum0, unpack256(a0 + off), vec_chunk);
+        sum1 = dpbusd(sum1, unpack256(a1 + off), vec_chunk);
+        sum2 = dpbusd(sum2, unpack256(a2 + off), vec_chunk);
+        sum3 = dpbusd(sum3, unpack256(a3 + off), vec_chunk);
+      }
+
+      store_horizontal_add4(sum0, sum1, sum2, sum3, result + j);
+#endif
+    }
+
+    for (; j < cols; ++j) {
+      const uint8_t *aj = A + j * col_stride;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+      __m512i sum512 = _mm512_setzero_si512();
+      size_t i = 0;
+      for (; i + 64 <= rows; i += 64) {
+        const __m512i raw_x = _mm512_loadu_si512(x + i);
+        const __m512i vec = _mm512_shuffle_i64x2(raw_x, raw_x, 0xD8);
+        sum512 = dpbusd(sum512, unpack512(aj + i / 2), vec);
+      }
+      __m256i sum =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum512), _mm512_extracti64x4_epi64(sum512, 1));
+      if (i < rows) {
+        const __m256i vec_chunk = _mm256_loadu_si256((const __m256i *)(x + i));
+        sum = dpbusd(sum, unpack256(aj + i / 2), vec_chunk);
+      }
+      result[j] = horizontal_add(sum);
+#else
+      __m256i sum = _mm256_setzero_si256();
+      for (size_t i = 0; i < rows; i += 32) {
+        const __m256i col_chunk = unpack256(aj + i / 2);
         const __m256i vec_chunk = _mm256_loadu_si256((const __m256i *)(x + i));
         sum = dpbusd(sum, col_chunk, vec_chunk);
       }
-
       result[j] = horizontal_add(sum);
+#endif
     }
   }
 
@@ -671,16 +796,89 @@ struct SQ8Quantizer : SQQuantizer<8> {
   inline void matvec_product_A(const uint8_t *LORANN_RESTRICT A, const int8_t *LORANN_RESTRICT x,
                                float *LORANN_RESTRICT result, const size_t rows,
                                const size_t cols) const {
-    for (size_t j = 0; j < cols; ++j) {
-      __m256i sum = _mm256_setzero_si256();
+    size_t j = 0;
+
+    for (; j + 4 <= cols; j += 4) {
+      const uint8_t *a0 = A + j * rows;
+      const uint8_t *a1 = a0 + rows;
+      const uint8_t *a2 = a1 + rows;
+      const uint8_t *a3 = a2 + rows;
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+      __m512i sum0 = _mm512_setzero_si512();
+      __m512i sum1 = _mm512_setzero_si512();
+      __m512i sum2 = _mm512_setzero_si512();
+      __m512i sum3 = _mm512_setzero_si512();
+
+      size_t i = 0;
+      for (; i + 64 <= rows; i += 64) {
+        const __m512i vec = _mm512_loadu_si512(x + i);
+        sum0 = dpbusd(sum0, _mm512_loadu_si512(a0 + i), vec);
+        sum1 = dpbusd(sum1, _mm512_loadu_si512(a1 + i), vec);
+        sum2 = dpbusd(sum2, _mm512_loadu_si512(a2 + i), vec);
+        sum3 = dpbusd(sum3, _mm512_loadu_si512(a3 + i), vec);
+      }
+
+      __m256i t0 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum0), _mm512_extracti64x4_epi64(sum0, 1));
+      __m256i t1 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum1), _mm512_extracti64x4_epi64(sum1, 1));
+      __m256i t2 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum2), _mm512_extracti64x4_epi64(sum2, 1));
+      __m256i t3 =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum3), _mm512_extracti64x4_epi64(sum3, 1));
+
+      if (i < rows) {
+        const __m256i vec256 = _mm256_loadu_si256((const __m256i *)(x + i));
+        t0 = dpbusd(t0, _mm256_loadu_si256((const __m256i *)(a0 + i)), vec256);
+        t1 = dpbusd(t1, _mm256_loadu_si256((const __m256i *)(a1 + i)), vec256);
+        t2 = dpbusd(t2, _mm256_loadu_si256((const __m256i *)(a2 + i)), vec256);
+        t3 = dpbusd(t3, _mm256_loadu_si256((const __m256i *)(a3 + i)), vec256);
+      }
+
+      store_horizontal_add4(t0, t1, t2, t3, result + j);
+#else
+      __m256i sum0 = _mm256_setzero_si256();
+      __m256i sum1 = _mm256_setzero_si256();
+      __m256i sum2 = _mm256_setzero_si256();
+      __m256i sum3 = _mm256_setzero_si256();
 
       for (size_t i = 0; i < rows; i += 32) {
-        const __m256i col_chunk = _mm256_loadu_si256((const __m256i *)(A + i + j * rows));
+        const __m256i vec_chunk = _mm256_loadu_si256((const __m256i *)(x + i));
+        sum0 = dpbusd(sum0, _mm256_loadu_si256((const __m256i *)(a0 + i)), vec_chunk);
+        sum1 = dpbusd(sum1, _mm256_loadu_si256((const __m256i *)(a1 + i)), vec_chunk);
+        sum2 = dpbusd(sum2, _mm256_loadu_si256((const __m256i *)(a2 + i)), vec_chunk);
+        sum3 = dpbusd(sum3, _mm256_loadu_si256((const __m256i *)(a3 + i)), vec_chunk);
+      }
+
+      store_horizontal_add4(sum0, sum1, sum2, sum3, result + j);
+#endif
+    }
+
+    for (; j < cols; ++j) {
+      const uint8_t *aj = A + j * rows;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+      __m512i sum512 = _mm512_setzero_si512();
+      size_t i = 0;
+      for (; i + 64 <= rows; i += 64) {
+        sum512 = dpbusd(sum512, _mm512_loadu_si512(aj + i), _mm512_loadu_si512(x + i));
+      }
+      __m256i sum =
+          _mm256_add_epi32(_mm512_castsi512_si256(sum512), _mm512_extracti64x4_epi64(sum512, 1));
+      if (i < rows) {
+        sum = dpbusd(sum, _mm256_loadu_si256((const __m256i *)(aj + i)),
+                     _mm256_loadu_si256((const __m256i *)(x + i)));
+      }
+      result[j] = horizontal_add(sum);
+#else
+      __m256i sum = _mm256_setzero_si256();
+      for (size_t i = 0; i < rows; i += 32) {
+        const __m256i col_chunk = _mm256_loadu_si256((const __m256i *)(aj + i));
         const __m256i vec_chunk = _mm256_loadu_si256((const __m256i *)(x + i));
         sum = dpbusd(sum, col_chunk, vec_chunk);
       }
-
       result[j] = horizontal_add(sum);
+#endif
     }
   }
 
